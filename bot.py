@@ -1,5 +1,4 @@
 import asyncio
-import os
 import sqlite3
 
 from aiogram import Bot, Dispatcher, F
@@ -7,13 +6,16 @@ from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LabeledPrice, Message, PreCheckoutQuery,
-                           BotCommand, KeyboardButton, ReplyKeyboardMarkup)
+                           Message, BotCommand, KeyboardButton, ReplyKeyboardMarkup)
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+# ===== ВПИШИТЕ СВОИ ДАННЫЕ =====
+TOKEN = "ВАШ_ТОКЕН"
+ADMIN_ID = 0                      # ваш Telegram ID, без кавычек
+PHONE = "+7 900 000-00-00"        # номер для перевода
+BANK = "Сбербанк, Иван И."        # банк и получатель
+# ===============================
 
-db = sqlite3.connect("shop.db")
+db = sqlite3.connect("shop_rub.db")
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS offers(
@@ -21,8 +23,7 @@ CREATE TABLE IF NOT EXISTS offers(
     price INTEGER, after_text TEXT, active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT,
-    title TEXT, price INTEGER, charge_id TEXT UNIQUE, nick TEXT,
-    status TEXT DEFAULT 'paid');
+    title TEXT, price INTEGER, after_text TEXT, nick TEXT, status TEXT DEFAULT 'new');
 """)
 
 dp = Dispatcher()
@@ -36,6 +37,10 @@ class NewOffer(StatesGroup):
     after_text = State()
 
 
+class Buy(StatesGroup):
+    nick = State()
+
+
 class Support(StatesGroup):
     text = State()
 
@@ -43,7 +48,9 @@ class Support(StatesGroup):
 CATALOG, MY, HELP = "🛍 Каталог", "📦 Мои заказы", "💬 Поддержка"
 ADD, OFFERS, ORDERS = "➕ Новое предложение", "🗂 Мои предложения", "📋 Заказы"
 CANCEL = "❌ Отмена"
-STATUS = {"paid": "⏳ в работе", "done": "✅ выполнен", "refunded": "↩️ возврат"}
+STATUS = {"new": "💳 ждёт оплаты", "check": "🔎 проверка оплаты", "paid": "⏳ выполняется",
+          "sent": "📬 ждёт подтверждения получения", "done": "✅ завершён",
+          "cancelled": "❌ отменён", "problem": "⚠️ спор"}
 
 
 def keyboard(*rows):
@@ -81,8 +88,8 @@ def get_offer(offer_id):
 async def start(m: Message, state: FSMContext):
     await state.clear()
     await m.answer("Привет! Выберите нужный раздел в меню 👇\n\n"
-                   "1. Откройте каталог\n2. Выберите товар и оплатите звёздами\n"
-                   "3. Напишите ник в Fortnite", reply_markup=main_menu(m.from_user.id))
+                   "1. Откройте каталог\n2. Выберите товар и напишите свой ник\n"
+                   "3. Переведите деньги и пришлите чек", reply_markup=main_menu(m.from_user.id))
 
 
 @dp.message(Command("cancel"))
@@ -99,7 +106,7 @@ async def catalog(m: Message, state: FSMContext):
     if not offers:
         return await m.answer("Пока нет предложений. Загляните позже.")
     await m.answer("Выберите предложение:", reply_markup=inline(
-        *[[(f"{o['title']} — {o['price']} ⭐", f"show:{o['id']}")] for o in offers]))
+        *[[(f"{o['title']} — {o['price']} ₽", f"show:{o['id']}")] for o in offers]))
 
 
 @dp.message(F.text == MY)
@@ -131,22 +138,33 @@ async def my_offers(m: Message, state: FSMContext):
     if not offers:
         return await m.answer("Предложений нет. Нажмите «➕ Новое предложение».")
     for o in offers:
-        await m.answer(f"{o['title']} — {o['price']} ⭐\n\n{o['description']}\n\n"
+        await m.answer(f"{o['title']} — {o['price']} ₽\n\n{o['description']}\n\n"
                        f"После оплаты:\n{o['after_text']}"[:4000],
                        reply_markup=inline([("🗑 Удалить", f"del:{o['id']}")]))
+
+
+def order_text(r):
+    return (f"Заказ №{r['id']}: {r['title']}, {r['price']} ₽\nНик: {r['nick']}\n"
+            f"@{r['username']} (id {r['user_id']})\n{STATUS[r['status']]}")
+
+
+def admin_buttons(r):
+    i = r["id"]
+    if r["status"] == "check":
+        return inline([("✅ Деньги пришли", f"o:ok:{i}"), ("❌ Не пришли", f"o:no:{i}")])
+    if r["status"] in ("paid", "problem"):
+        return inline([("📬 Заказ выполнен", f"o:sent:{i}")])
 
 
 @dp.message(F.text == ORDERS, is_admin)
 async def orders(m: Message, state: FSMContext):
     await state.clear()
-    rows = query("SELECT * FROM orders WHERE status='paid' ORDER BY id LIMIT 20")
+    rows = query("SELECT * FROM orders WHERE status IN ('check','paid','sent','problem') "
+                 "ORDER BY id LIMIT 20")
     if not rows:
         return await m.answer("Активных заказов нет.")
     for r in rows:
-        await m.answer(f"№{r['id']} {r['title']}, {r['price']} ⭐\n"
-                       f"Ник: {r['nick'] or 'не указан'}\n@{r['username']} (id {r['user_id']})",
-                       reply_markup=inline([("✅ Выполнен", f"done:{r['id']}"),
-                                            ("↩️ Возврат", f"ask:{r['id']}")]))
+        await m.answer(order_text(r), reply_markup=admin_buttons(r))
 
 
 @dp.message(Support.text, F.text)
@@ -162,48 +180,37 @@ async def show(c: CallbackQuery):
     o = get_offer(int(c.data.split(":")[1]))
     if not o:
         return await c.answer("Предложение недоступно", show_alert=True)
-    await c.message.answer(f"{o['title']}\n\n{o['description']}\n\nЦена: {o['price']} ⭐",
-                           reply_markup=inline([(f"💳 Купить за {o['price']} ⭐", f"buy:{o['id']}")]))
+    await c.message.answer(f"{o['title']}\n\n{o['description']}\n\nЦена: {o['price']} ₽",
+                           reply_markup=inline([(f"💳 Купить за {o['price']} ₽", f"buy:{o['id']}")]))
     await c.answer()
 
 
 @dp.callback_query(F.data.startswith("buy:"))
-async def buy(c: CallbackQuery):
+async def buy(c: CallbackQuery, state: FSMContext):
     o = get_offer(int(c.data.split(":")[1]))
     if not o:
         return await c.answer("Предложение недоступно", show_alert=True)
-    await c.message.answer_invoice(
-        title=o["title"], description=o["description"], currency="XTR", provider_token="",
-        payload=f"{o['id']}:{o['price']}",
-        prices=[LabeledPrice(label=o["title"], amount=o["price"])])
+    await state.set_state(Buy.nick)
+    await state.update_data(offer_id=o["id"])
+    await c.message.answer("Напишите ваш ник в Fortnite (пароль не нужен):", reply_markup=cancel_menu)
     await c.answer()
 
 
-@dp.pre_checkout_query()
-async def pre_checkout(q: PreCheckoutQuery):
-    offer_id, price = map(int, q.invoice_payload.split(":"))
-    o = get_offer(offer_id)
-    if o and o["price"] == price == q.total_amount:
-        await q.answer(ok=True)
-    else:
-        await q.answer(ok=False, error_message="Предложение изменилось. Откройте /start")
-
-
-@dp.message(F.successful_payment)
-async def paid(m: Message, bot: Bot, state: FSMContext):
+@dp.message(Buy.nick, F.text)
+async def buy_nick(m: Message, state: FSMContext):
+    o = get_offer((await state.get_data())["offer_id"])
     await state.clear()
-    p = m.successful_payment
-    offer_id = int(p.invoice_payload.split(":")[0])
-    o = query("SELECT * FROM offers WHERE id=?", offer_id)[0]
+    if not o:
+        return await m.answer("Предложение недоступно.", reply_markup=main_menu(m.from_user.id))
+    query("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='new'", m.from_user.id)
     with db:
         order_id = db.execute(
-            "INSERT INTO orders(user_id, username, title, price, charge_id) VALUES(?,?,?,?,?)",
-            (m.from_user.id, m.from_user.username, o["title"], p.total_amount,
-             p.telegram_payment_charge_id)).lastrowid
-    await m.answer(f"✅ Оплата получена! Заказ №{order_id}\n\n{o['after_text']}")
-    await m.answer("Напишите ваш ник в Fortnite (Epic Games). Пароль не присылайте!")
-    await bot.send_message(ADMIN_ID, f"💰 Заказ №{order_id}: {o['title']}, {p.total_amount} ⭐\n"
-                                     f"Покупатель: @{m.from_user.username} (id {m.from_user.id})")
+            "INSERT INTO orders(user_id, username, title, price, after_text, nick) VALUES(?,?,?,?,?,?)",
+            (m.from_user.id, m.from_user.username, o["title"], o["price"], o["after_text"],
+             m.text[:64])).lastrowid
+    await m.answer(f"Заказ №{order_id}\n\nПереведите {o['price']} ₽ по номеру:\n{PHONE}\n{BANK}\n\n"
+                   "После перевода пришлите сюда скриншот чека (фото или файл).",
+                   reply_markup=main_menu(m.from_user.id))
 
 
 # ---------- Создание предложения ----------
@@ -222,7 +229,7 @@ async def add_description(m: Message, state: FSMContext):
         return await m.answer("Слишком длинно, максимум 255 символов.")
     await state.update_data(description=m.text)
     await state.set_state(NewOffer.price)
-    await m.answer("Шаг 3 из 4. Цена в звёздах (целое число):")
+    await m.answer("Шаг 3 из 4. Цена в рублях (целое число):")
 
 
 @dp.message(NewOffer.price, F.text)
@@ -253,57 +260,80 @@ async def delete(c: CallbackQuery):
     await c.answer()
 
 
-@dp.callback_query(F.data.startswith("ask:"), is_admin)
-async def ask_refund(c: CallbackQuery):
-    order_id = c.data.split(":")[1]
-    await c.message.answer(f"Точно вернуть звёзды за заказ №{order_id}?",
-                           reply_markup=inline([("Да, вернуть", f"refund:{order_id}"), ("Нет", "no:0")]))
+# ---------- Заказ: оплата и получение ----------
+def change(order_id, old, new):
+    """Меняет статус, только если он ещё старый (защита от двойных нажатий)."""
+    marks = ",".join("?" * len(old))
+    with db:
+        cur = db.execute(f"UPDATE orders SET status=? WHERE id=? AND status IN ({marks})",
+                         (new, order_id, *old))
+    return cur.rowcount == 1
+
+
+def get_order(order_id):
+    return query("SELECT * FROM orders WHERE id=?", order_id)[0]
+
+
+@dp.message(StateFilter(None), F.photo | F.document)
+async def receipt(m: Message, bot: Bot):
+    rows = query("SELECT id FROM orders WHERE user_id=? AND status='new'", m.from_user.id)
+    if not rows or not change(rows[0]["id"], ["new"], "check"):
+        return await m.answer("Нет заказа, ожидающего оплаты. Откройте каталог.")
+    r = get_order(rows[0]["id"])
+    await m.copy_to(ADMIN_ID)
+    await bot.send_message(ADMIN_ID, order_text(r) + "\n\nПроверьте поступление в банке!",
+                           reply_markup=admin_buttons(r))
+    await m.answer("Чек отправлен. Ждите подтверждения.")
+
+
+@dp.callback_query(F.data.startswith("o:"))
+async def order_action(c: CallbackQuery, bot: Bot):
+    _, action, order_id = c.data.split(":")
+    order_id = int(order_id)
+    r = get_order(order_id)
+    admin_action = action in ("ok", "no", "sent")
+    if c.from_user.id != (ADMIN_ID if admin_action else r["user_id"]):
+        return await c.answer("Нет доступа", show_alert=True)
+    old, new = {"ok": (["check"], "paid"), "no": (["check"], "new"),
+                "sent": (["paid", "problem"], "sent"), "got": (["sent"], "done"),
+                "bad": (["sent"], "problem")}[action]
+    if not change(order_id, old, new):
+        return await c.answer("Это действие уже недоступно", show_alert=True)
     await c.answer()
-
-
-@dp.callback_query(F.data.startswith("no:"), is_admin)
-async def no_refund(c: CallbackQuery):
-    await c.message.edit_text("Возврат отменён.")
-    await c.answer()
-
-
-@dp.callback_query(F.data.startswith(("done:", "refund:")), is_admin)
-async def close_order(c: CallbackQuery, bot: Bot):
-    action, order_id = c.data.split(":")
-    rows = query("SELECT * FROM orders WHERE id=?", int(order_id))
-    r = rows[0] if rows else None
-    if not r or r["status"] == "refunded" or (action == "done" and r["status"] == "done"):
-        return await c.answer("Заказ уже закрыт", show_alert=True)
-    if action == "refund":
-        await bot.refund_star_payment(r["user_id"], r["charge_id"])
-        status, text = "refunded", f"Звёзды за заказ №{order_id} возвращены."
+    await c.message.edit_reply_markup(reply_markup=None)
+    r = get_order(order_id)
+    user = r["user_id"]
+    if action == "ok":
+        await bot.send_message(user, f"✅ Оплата заказа №{order_id} подтверждена!\n\n{r['after_text']}")
+        await c.message.answer(order_text(r), reply_markup=admin_buttons(r))
+    elif action == "no":
+        await bot.send_message(user, f"❌ Оплата заказа №{order_id} не найдена. Проверьте перевод и "
+                                     "пришлите чек ещё раз или напишите в поддержку.")
+        await c.message.answer("Покупатель уведомлён.")
+    elif action == "sent":
+        await bot.send_message(user, f"📬 Заказ №{order_id} выполнен. Проверьте и подтвердите:",
+                               reply_markup=inline([("✅ Всё получил", f"o:got:{order_id}")],
+                                                   [("⚠️ Не получил", f"o:bad:{order_id}")]))
+        await c.message.answer("Ждём подтверждения покупателя.")
+    elif action == "got":
+        await c.message.answer("Спасибо за покупку! 🎉")
+        await bot.send_message(ADMIN_ID, f"✅ Покупатель подтвердил получение заказа №{order_id}.")
     else:
-        status, text = "done", f"🎉 Заказ №{order_id} выполнен. Спасибо!"
-    query("UPDATE orders SET status=? WHERE id=?", status, r["id"])
-    await c.message.edit_text(f"Заказ №{order_id}: {STATUS[status]}")
-    await c.answer()
-    await bot.send_message(r["user_id"], text)
+        await c.message.answer("Передал администратору, он разберётся.")
+        await bot.send_message(ADMIN_ID, order_text(r), reply_markup=admin_buttons(r))
 
 
-# ---------- Ник покупателя (должен быть последним) ----------
-@dp.message(StateFilter(None), F.text, ~F.text.startswith("/"))
-async def nickname(m: Message, bot: Bot):
-    rows = query("SELECT id FROM orders WHERE user_id=? AND nick IS NULL AND status='paid' "
-                 "ORDER BY id LIMIT 1", m.from_user.id)
-    if not rows:
-        return await m.answer("Выберите раздел в меню 👇", reply_markup=main_menu(m.from_user.id))
-    order_id, nick = rows[0]["id"], m.text[:64]
-    query("UPDATE orders SET nick=? WHERE id=?", nick, order_id)
-    await m.answer("Ник записан, ожидайте выполнения.", reply_markup=main_menu(m.from_user.id))
-    await bot.send_message(ADMIN_ID, f"Заказ №{order_id}, ник: {nick}")
+@dp.message(StateFilter(None))
+async def other(m: Message):
+    await m.answer("Выберите раздел в меню 👇", reply_markup=main_menu(m.from_user.id))
 
 
 async def main():
-    if not TOKEN or not ADMIN_ID:
-        raise SystemExit("Задайте переменные BOT_TOKEN и ADMIN_ID")
+    if TOKEN == "ВАШ_ТОКЕН" or not ADMIN_ID:
+        raise SystemExit("Впишите TOKEN и ADMIN_ID в начале файла")
     bot = Bot(TOKEN)
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
-                               BotCommand(command="paysupport", description="Поддержка по оплате")])
+                               BotCommand(command="paysupport", description="Поддержка")])
     await dp.start_polling(bot)
 
 
