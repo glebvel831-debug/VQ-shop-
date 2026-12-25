@@ -1,5 +1,7 @@
 import asyncio
 import sqlite3
+import logging
+logging.basicConfig(level=logging.INFO)
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
@@ -9,10 +11,10 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            Message, BotCommand, KeyboardButton, ReplyKeyboardMarkup)
 
 # ===== ВПИШИТЕ СВОИ ДАННЫЕ =====
-TOKEN = "ВАШ_ТОКЕН"
-ADMIN_ID = 0                      # ваш Telegram ID, без кавычек
-PHONE = "+7 900 000-00-00"        # номер для перевода
-BANK = "Сбербанк, Иван И."        # банк и получатель
+TOKEN = 9093198938:AAG-O6RPxjCuTd1PEZpXBYPQUxLVN4u-oVg
+ADMIN_ID = 8777348881                      # ваш Telegram ID, без кавычек
+PHONE = "+7 937 204-47-64"        # номер для перевода
+BANK = "Сбербанк/Тбанк, Глеб/Дниил."        # банк и получатель
 # ===============================
 
 db = sqlite3.connect("shop_rub.db")
@@ -334,6 +336,7 @@ async def main():
     bot = Bot(TOKEN)
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
                                BotCommand(command="paysupport", description="Поддержка")])
+    await bot.delete_webhook()
     await dp.start_polling(bot)
 
 
