@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import secrets
 from html import escape
 import logging
 logging.basicConfig(level=logging.INFO)
@@ -13,8 +14,8 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            Message, BotCommand, KeyboardButton, ReplyKeyboardMarkup)
 
 # ===== ВПИШИТЕ СВОИ ДАННЫЕ =====
-TOKEN = "ВАШ_ТОКЕН"
-ADMIN_ID = 0                      # ваш Telegram ID, без кавычек
+TOKEN = "9093198938:AAG-O6RPxjCuTd1PEZpXBYPQUxLVN4u-oVg"
+ADMIN_ID = 8777348881             # ваш Telegram ID
 PHONE = "+7 900 000-00-00"        # номер для перевода
 BANK = "Сбербанк, Иван И."        # банк и получатель
 # ===============================
@@ -36,6 +37,14 @@ for table, column in (("offers", "need_pass"), ("orders", "need_pass"), ("orders
     except sqlite3.OperationalError:
         pass  # колонка уже есть
 
+db.execute("""CREATE TABLE IF NOT EXISTS promos(
+    code TEXT PRIMARY KEY, percent INTEGER, offer_id INTEGER, uses INTEGER)""")
+for column in ("offer_id INTEGER DEFAULT 0", "promo TEXT"):
+    try:
+        db.execute(f"ALTER TABLE orders ADD COLUMN {column}")
+    except sqlite3.OperationalError:
+        pass
+
 dp = Dispatcher()
 is_admin = F.from_user.id == ADMIN_ID
 
@@ -46,6 +55,17 @@ class NewOffer(StatesGroup):
     price = State()
     after_text = State()
     need_pass = State()
+
+
+class Promo(StatesGroup):
+    code = State()
+
+
+class NewPromo(StatesGroup):
+    code = State()
+    percent = State()
+    offer = State()
+    uses = State()
 
 
 class Chat(StatesGroup):
@@ -68,7 +88,8 @@ class Support(StatesGroup):
 CATALOG, MY, HELP = "🛍 Каталог", "📦 Мои заказы", "💬 Поддержка"
 ADD, OFFERS, ORDERS = "➕ Новое предложение", "🗂 Мои предложения", "📋 Заказы"
 CANCEL = "❌ Отмена"
-STATUS = {"new": "💳 ждёт оплаты", "check": "🔎 проверка оплаты", "paid": "⏳ выполняется",
+PROMOS = "🎟 Промокоды"
+STATUS = {"draft": "📝 не оформлен", "new": "💳 ждёт оплаты", "check": "🔎 проверка оплаты", "paid": "⏳ выполняется",
           "sent": "📬 ждёт подтверждения получения", "done": "✅ завершён",
           "cancelled": "❌ отменён", "problem": "⚠️ спор"}
 
@@ -81,7 +102,7 @@ def keyboard(*rows):
 def main_menu(user_id):
     rows = [[CATALOG], [MY, HELP]]
     if user_id == ADMIN_ID:
-        rows += [[ADD], [OFFERS, ORDERS]]
+        rows += [[ADD], [OFFERS, ORDERS], [PROMOS]]
     return keyboard(*rows)
 
 
@@ -132,7 +153,7 @@ async def catalog(m: Message, state: FSMContext):
 @dp.message(F.text == MY)
 async def my_orders(m: Message, state: FSMContext):
     await state.clear()
-    rows = query("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", m.from_user.id)
+    rows = query("SELECT * FROM orders WHERE user_id=? AND status!='draft' ORDER BY id DESC LIMIT 10", m.from_user.id)
     text = "\n".join(f"№{r['id']} {r['title']} — {STATUS[r['status']]}" for r in rows)
     await m.answer(text or "У вас пока нет заказов.")
 
@@ -259,17 +280,167 @@ async def buy_nick(m: Message, state: FSMContext):
     await create_order(m, m.from_user, o, m.text[:64])
 
 
+def release(order):
+    """Отменяет неоплаченный заказ и возвращает использование промокода."""
+    if change(order["id"], ["draft", "new"], "cancelled") and order["status"] == "new" and order["promo"]:
+        query("UPDATE promos SET uses=uses+1 WHERE code=?", order["promo"])
+
+
+def find_promo(code, offer_id):
+    rows = query("SELECT * FROM promos WHERE code=? AND uses>0 AND offer_id IN (0, ?)", code, offer_id)
+    return rows[0] if rows else None
+
+
+def discounted(price, percent):
+    return max(1, price * (100 - percent) // 100)
+
+
+async def show_checkout(m: Message, r):
+    price, note = r["price"], ""
+    p = find_promo(r["promo"], r["offer_id"]) if r["promo"] else None
+    if p:
+        price = discounted(r["price"], p["percent"])
+        note = f"Промокод {p['code']}: −{p['percent']}%\n"
+    i = r["id"]
+    await m.answer(f"🧾 {r['title']}\nНик: {r['nick']}\nЦена: {r['price']} ₽\n{note}\n"
+                   f"💰 К оплате: {price} ₽",
+                   reply_markup=inline([("🎟 Ввести промокод", f"promo:{i}")],
+                                       [("✅ Перейти к оплате", f"pay:{i}")],
+                                       [("❌ Отменить заказ", f"drop:{i}")]))
+
+
 async def create_order(m: Message, user, o, nick):
-    query("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='new'", user.id)
+    for old in query("SELECT * FROM orders WHERE user_id=? AND status IN ('draft','new')", user.id):
+        release(old)
     with db:
         order_id = db.execute(
-            "INSERT INTO orders(user_id, username, title, price, after_text, nick, need_pass) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO orders(user_id, username, title, price, after_text, nick, need_pass, "
+            "offer_id, status) VALUES(?,?,?,?,?,?,?,?,'draft')",
             (user.id, user.username, o["title"], o["price"], o["after_text"], nick,
-             o["need_pass"])).lastrowid
-    await m.answer(f"Заказ №{order_id}\n\nПереведите {o['price']} ₽ по номеру:\n{PHONE}\n{BANK}\n\n"
-                   "После перевода пришлите сюда скриншот чека (фото или файл).",
-                   reply_markup=main_menu(user.id))
+             o["need_pass"], o["id"])).lastrowid
+    await m.answer("Проверьте заказ 👇", reply_markup=main_menu(user.id))
+    await show_checkout(m, get_order(order_id))
+
+
+@dp.callback_query(F.data.startswith(("promo:", "pay:", "drop:")))
+async def checkout(c: CallbackQuery, state: FSMContext):
+    action, order_id = c.data.split(":")
+    r = get_order(int(order_id))
+    allowed = ["draft", "new"] if action == "drop" else ["draft"]
+    if c.from_user.id != r["user_id"] or r["status"] not in allowed:
+        return await c.answer("Это уже недоступно", show_alert=True)
+    await c.answer()
+    if action == "promo":
+        await state.set_state(Promo.code)
+        await state.set_data({"order_id": r["id"]})
+        return await c.message.answer("Введите промокод:", reply_markup=cancel_menu)
+    await state.clear()
+    await c.message.edit_reply_markup(reply_markup=None)
+    if action == "drop":
+        release(r)
+        return await c.message.answer("Заказ отменён.", reply_markup=main_menu(c.from_user.id))
+    price = r["price"]
+    if r["promo"]:
+        p = find_promo(r["promo"], r["offer_id"])
+        if p:  # списываем одно использование
+            with db:
+                p_ok = db.execute("UPDATE promos SET uses=uses-1 WHERE code=? AND uses>0",
+                                  (r["promo"],)).rowcount
+        if not p or not p_ok:
+            query("UPDATE orders SET promo=NULL WHERE id=?", r["id"])
+            await c.message.answer("Промокод больше не действует.")
+            return await show_checkout(c.message, get_order(r["id"]))
+        price = discounted(price, p["percent"])
+    query("UPDATE orders SET price=?, status='new' WHERE id=?", price, r["id"])
+    await c.message.answer(f"Заказ №{r['id']}\n\nПереведите {price} ₽ по номеру:\n{PHONE}\n{BANK}\n\n"
+                           "После перевода пришлите сюда скриншот чека (фото или файл).",
+                           reply_markup=inline([("❌ Отменить заказ", f"drop:{r['id']}")]))
+
+
+@dp.message(Promo.code, F.text)
+async def promo_enter(m: Message, state: FSMContext):
+    r = get_order((await state.get_data())["order_id"])
+    await state.clear()
+    if r["status"] != "draft":
+        return await m.answer("Заказ уже закрыт.", reply_markup=main_menu(m.from_user.id))
+    code = m.text.strip().upper()
+    if find_promo(code, r["offer_id"]):
+        query("UPDATE orders SET promo=? WHERE id=?", code, r["id"])
+        await m.answer("✅ Промокод применён.", reply_markup=main_menu(m.from_user.id))
+    else:
+        await m.answer("❌ Такой промокод не подходит или закончился.",
+                       reply_markup=main_menu(m.from_user.id))
+    await show_checkout(m, get_order(r["id"]))
+
+
+# ---------- Промокоды (админ) ----------
+@dp.message(F.text == PROMOS, is_admin)
+async def promos(m: Message, state: FSMContext):
+    await state.clear()
+    for p in query("SELECT p.*, o.title FROM promos p LEFT JOIN offers o ON o.id=p.offer_id"):
+        await m.answer(f"{p['code']}: −{p['percent']}%\nНа что: {p['title'] or 'все товары'}\n"
+                       f"Осталось раз: {p['uses']}",
+                       reply_markup=inline([("🗑 Удалить", f"pdel:{p['code']}")]))
+    await m.answer("Управление промокодами:", reply_markup=inline([("➕ Создать промокод", "pnew:0")]))
+
+
+@dp.callback_query(F.data.startswith("pdel:"), is_admin)
+async def promo_delete(c: CallbackQuery):
+    query("DELETE FROM promos WHERE code=?", c.data[5:])
+    await c.message.edit_text("🗑 Промокод удалён.")
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("pnew:"), is_admin)
+async def promo_new(c: CallbackQuery, state: FSMContext):
+    await state.set_state(NewPromo.code)
+    await c.message.answer("Шаг 1 из 4. Придумайте код (латиница и цифры) или отправьте - "
+                           "для случайного:", reply_markup=cancel_menu)
+    await c.answer()
+
+
+@dp.message(NewPromo.code, F.text)
+async def promo_code(m: Message, state: FSMContext):
+    code = m.text.strip().upper()
+    if code == "-":
+        code = secrets.token_hex(4).upper()
+    if not (code.isascii() and code.isalnum() and len(code) <= 20):
+        return await m.answer("Только латиница и цифры, до 20 символов.")
+    if query("SELECT 1 FROM promos WHERE code=?", code):
+        return await m.answer("Такой код уже есть, введите другой.")
+    await state.update_data(code=code)
+    await state.set_state(NewPromo.percent)
+    await m.answer("Шаг 2 из 4. Скидка в процентах (1–99):")
+
+
+@dp.message(NewPromo.percent, F.text)
+async def promo_percent(m: Message, state: FSMContext):
+    if not m.text.isdecimal() or not 1 <= int(m.text) <= 99:
+        return await m.answer("Введите число от 1 до 99.")
+    await state.update_data(percent=int(m.text))
+    await state.set_state(NewPromo.offer)
+    offers = query("SELECT * FROM offers WHERE active=1")
+    await m.answer("Шаг 3 из 4. На что скидка?", reply_markup=inline(
+        [("Все товары", "pof:0")], *[[(o["title"], f"pof:{o['id']}")] for o in offers]))
+
+
+@dp.callback_query(NewPromo.offer, F.data.startswith("pof:"), is_admin)
+async def promo_offer(c: CallbackQuery, state: FSMContext):
+    await state.update_data(offer_id=int(c.data[4:]))
+    await state.set_state(NewPromo.uses)
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.message.answer("Шаг 4 из 4. Сколько раз можно использовать?")
+    await c.answer()
+
+
+@dp.message(NewPromo.uses, F.text)
+async def promo_uses(m: Message, state: FSMContext):
+    if not m.text.isdecimal() or not 1 <= int(m.text) <= 100000:
+        return await m.answer("Введите число от 1 до 100000.")
+    d = await state.get_data()
+    query("INSERT INTO promos VALUES(?,?,?,?)", d["code"], d["percent"], d["offer_id"], int(m.text))
+    await state.clear()
+    await m.answer(f"✅ Промокод создан: {d['code']}", reply_markup=main_menu(m.from_user.id))
 
 
 # ---------- Создание предложения ----------
