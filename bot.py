@@ -48,6 +48,10 @@ class NewOffer(StatesGroup):
     need_pass = State()
 
 
+class Chat(StatesGroup):
+    text = State()
+
+
 class Creds(StatesGroup):
     login = State()
     password = State()
@@ -167,13 +171,15 @@ def order_text(r):
 
 def admin_buttons(r):
     i = r["id"]
+    rows = []
     if r["status"] == "check":
-        return inline([("✅ Деньги пришли", f"o:ok:{i}"), ("❌ Не пришли", f"o:no:{i}")])
+        rows.append([("✅ Деньги пришли", f"o:ok:{i}"), ("❌ Не пришли", f"o:no:{i}")])
     if r["status"] in ("paid", "problem"):
-        rows = [[("📬 Заказ выполнен", f"o:sent:{i}")]]
+        rows.append([("📬 Заказ выполнен", f"o:sent:{i}")])
         if r["need_pass"]:
             rows.append([("🔁 Запросить данные заново", f"again:{i}")])
-        return inline(*rows)
+    rows.append([("💬 Написать покупателю", f"chat:{r['user_id']}")])
+    return inline(*rows)
 
 
 @dp.message(F.text == ORDERS, is_admin)
@@ -187,11 +193,34 @@ async def orders(m: Message, state: FSMContext):
         await m.answer(order_text(r), reply_markup=admin_buttons(r))
 
 
-@dp.message(Support.text, F.text)
-async def support_send(m: Message, state: FSMContext, bot: Bot):
-    await bot.send_message(ADMIN_ID, f"❓ @{m.from_user.username} (id {m.from_user.id}):\n{m.text[:3500]}")
+def reply_button(peer_id):
+    return inline([("✍️ Ответить", f"chat:{peer_id}")])
+
+
+async def relay(bot: Bot, m: Message, peer_id):
+    who = "Продавец" if m.from_user.id == ADMIN_ID else f"@{m.from_user.username} (id {m.from_user.id})"
+    await bot.send_message(peer_id, f"💬 {who}:")
+    await m.copy_to(peer_id, reply_markup=reply_button(m.from_user.id))
+
+
+@dp.message(Support.text)
+@dp.message(Chat.text)
+async def chat_send(m: Message, state: FSMContext, bot: Bot):
+    peer = (await state.get_data()).get("peer") if await state.get_state() == Chat.text.state else ADMIN_ID
     await state.clear()
-    await m.answer("Передал администратору.", reply_markup=main_menu(m.from_user.id))
+    await relay(bot, m, peer)
+    await m.answer("✅ Сообщение отправлено.", reply_markup=main_menu(m.from_user.id))
+
+
+@dp.callback_query(F.data.startswith("chat:"))
+async def chat_start(c: CallbackQuery, state: FSMContext):
+    peer = int(c.data.split(":")[1])
+    if c.from_user.id != ADMIN_ID:
+        peer = ADMIN_ID  # покупатель может писать только продавцу
+    await state.set_state(Chat.text)
+    await state.set_data({"peer": peer})
+    await c.message.answer("Напишите сообщение (можно фото):", reply_markup=cancel_menu)
+    await c.answer()
 
 
 # ---------- Покупка ----------
