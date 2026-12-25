@@ -1,9 +1,11 @@
 import asyncio
 import sqlite3
+from html import escape
 import logging
 logging.basicConfig(level=logging.INFO)
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -11,10 +13,10 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            Message, BotCommand, KeyboardButton, ReplyKeyboardMarkup)
 
 # ===== ВПИШИТЕ СВОИ ДАННЫЕ =====
-TOKEN = 9093198938:AAG-O6RPxjCuTd1PEZpXBYPQUxLVN4u-oVg
-ADMIN_ID = 8777348881                      # ваш Telegram ID, без кавычек
-PHONE = "+7 937 204-47-64"        # номер для перевода
-BANK = "Сбербанк/Тбанк, Глеб/Дниил."        # банк и получатель
+TOKEN = "ВАШ_ТОКЕН"
+ADMIN_ID = 0                      # ваш Telegram ID, без кавычек
+PHONE = "+7 900 000-00-00"        # номер для перевода
+BANK = "Сбербанк, Иван И."        # банк и получатель
 # ===============================
 
 db = sqlite3.connect("shop_rub.db")
@@ -27,6 +29,12 @@ CREATE TABLE IF NOT EXISTS orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT,
     title TEXT, price INTEGER, after_text TEXT, nick TEXT, status TEXT DEFAULT 'new');
 """)
+# добавляет новые колонки в уже существующую базу
+for table, column in (("offers", "need_pass"), ("orders", "need_pass"), ("orders", "creds_msg")):
+    try:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # колонка уже есть
 
 dp = Dispatcher()
 is_admin = F.from_user.id == ADMIN_ID
@@ -37,6 +45,12 @@ class NewOffer(StatesGroup):
     description = State()
     price = State()
     after_text = State()
+    need_pass = State()
+
+
+class Creds(StatesGroup):
+    login = State()
+    password = State()
 
 
 class Buy(StatesGroup):
@@ -130,7 +144,7 @@ async def support(m: Message, state: FSMContext):
 async def add(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(NewOffer.title)
-    await m.answer("Шаг 1 из 4. Название (до 32 символов):", reply_markup=cancel_menu)
+    await m.answer("Шаг 1 из 5. Название (до 32 символов):", reply_markup=cancel_menu)
 
 
 @dp.message(F.text == OFFERS, is_admin)
@@ -141,6 +155,7 @@ async def my_offers(m: Message, state: FSMContext):
         return await m.answer("Предложений нет. Нажмите «➕ Новое предложение».")
     for o in offers:
         await m.answer(f"{o['title']} — {o['price']} ₽\n\n{o['description']}\n\n"
+                       f"Пароль: {'нужен' if o['need_pass'] else 'не нужен'}\n\n"
                        f"После оплаты:\n{o['after_text']}"[:4000],
                        reply_markup=inline([("🗑 Удалить", f"del:{o['id']}")]))
 
@@ -155,7 +170,10 @@ def admin_buttons(r):
     if r["status"] == "check":
         return inline([("✅ Деньги пришли", f"o:ok:{i}"), ("❌ Не пришли", f"o:no:{i}")])
     if r["status"] in ("paid", "problem"):
-        return inline([("📬 Заказ выполнен", f"o:sent:{i}")])
+        rows = [[("📬 Заказ выполнен", f"o:sent:{i}")]]
+        if r["need_pass"]:
+            rows.append([("🔁 Запросить данные заново", f"again:{i}")])
+        return inline(*rows)
 
 
 @dp.message(F.text == ORDERS, is_admin)
@@ -192,9 +210,14 @@ async def buy(c: CallbackQuery, state: FSMContext):
     o = get_offer(int(c.data.split(":")[1]))
     if not o:
         return await c.answer("Предложение недоступно", show_alert=True)
-    await state.set_state(Buy.nick)
-    await state.update_data(offer_id=o["id"])
-    await c.message.answer("Напишите ваш ник в Fortnite (пароль не нужен):", reply_markup=cancel_menu)
+    if o["need_pass"]:
+        await c.message.answer("⚠️ Для этого товара нужен вход в ваш аккаунт Epic Games. Логин и пароль "
+                               "бот спросит только после подтверждения оплаты.")
+        await create_order(c.message, c.from_user, o, "вход в аккаунт")
+    else:
+        await state.set_state(Buy.nick)
+        await state.update_data(offer_id=o["id"])
+        await c.message.answer("Напишите ваш ник в Fortnite (пароль не нужен):", reply_markup=cancel_menu)
     await c.answer()
 
 
@@ -204,15 +227,20 @@ async def buy_nick(m: Message, state: FSMContext):
     await state.clear()
     if not o:
         return await m.answer("Предложение недоступно.", reply_markup=main_menu(m.from_user.id))
-    query("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='new'", m.from_user.id)
+    await create_order(m, m.from_user, o, m.text[:64])
+
+
+async def create_order(m: Message, user, o, nick):
+    query("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='new'", user.id)
     with db:
         order_id = db.execute(
-            "INSERT INTO orders(user_id, username, title, price, after_text, nick) VALUES(?,?,?,?,?,?)",
-            (m.from_user.id, m.from_user.username, o["title"], o["price"], o["after_text"],
-             m.text[:64])).lastrowid
+            "INSERT INTO orders(user_id, username, title, price, after_text, nick, need_pass) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (user.id, user.username, o["title"], o["price"], o["after_text"], nick,
+             o["need_pass"])).lastrowid
     await m.answer(f"Заказ №{order_id}\n\nПереведите {o['price']} ₽ по номеру:\n{PHONE}\n{BANK}\n\n"
                    "После перевода пришлите сюда скриншот чека (фото или файл).",
-                   reply_markup=main_menu(m.from_user.id))
+                   reply_markup=main_menu(user.id))
 
 
 # ---------- Создание предложения ----------
@@ -222,7 +250,7 @@ async def add_title(m: Message, state: FSMContext):
         return await m.answer("Слишком длинно, максимум 32 символа.")
     await state.update_data(title=m.text)
     await state.set_state(NewOffer.description)
-    await m.answer("Шаг 2 из 4. Описание (до 255 символов):")
+    await m.answer("Шаг 2 из 5. Описание (до 255 символов):")
 
 
 @dp.message(NewOffer.description, F.text)
@@ -231,7 +259,7 @@ async def add_description(m: Message, state: FSMContext):
         return await m.answer("Слишком длинно, максимум 255 символов.")
     await state.update_data(description=m.text)
     await state.set_state(NewOffer.price)
-    await m.answer("Шаг 3 из 4. Цена в рублях (целое число):")
+    await m.answer("Шаг 3 из 5. Цена в рублях (целое число):")
 
 
 @dp.message(NewOffer.price, F.text)
@@ -240,18 +268,29 @@ async def add_price(m: Message, state: FSMContext):
         return await m.answer("Введите число от 1 до 100000.")
     await state.update_data(price=int(m.text))
     await state.set_state(NewOffer.after_text)
-    await m.answer("Шаг 4 из 4. Сообщение после оплаты:")
+    await m.answer("Шаг 4 из 5. Сообщение после оплаты:")
 
 
 @dp.message(NewOffer.after_text, F.text)
 async def add_after(m: Message, state: FSMContext):
     if len(m.text) > 3500:
         return await m.answer("Слишком длинно, максимум 3500 символов.")
+    await state.update_data(after_text=m.text)
+    await state.set_state(NewOffer.need_pass)
+    await m.answer("Шаг 5 из 5. Нужен вход в аккаунт покупателя?",
+                   reply_markup=inline([("🔐 Нужен пароль", "np:1"), ("👤 Только ник", "np:0")]))
+
+
+@dp.callback_query(NewOffer.need_pass, F.data.startswith("np:"), is_admin)
+async def add_need_pass(c: CallbackQuery, state: FSMContext):
     d = await state.get_data()
-    query("INSERT INTO offers(title, description, price, after_text) VALUES(?,?,?,?)",
-          d["title"], d["description"], d["price"], m.text)
+    query("INSERT INTO offers(title, description, price, after_text, need_pass) VALUES(?,?,?,?,?)",
+          d["title"], d["description"], d["price"], d["after_text"], int(c.data[-1]))
     await state.clear()
-    await m.answer("✅ Предложение создано и уже в каталоге.", reply_markup=main_menu(m.from_user.id))
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.message.answer("✅ Предложение создано и уже в каталоге.",
+                           reply_markup=main_menu(c.from_user.id))
+    await c.answer()
 
 
 # ---------- Кнопки админа ----------
@@ -274,6 +313,67 @@ def change(order_id, old, new):
 
 def get_order(order_id):
     return query("SELECT * FROM orders WHERE id=?", order_id)[0]
+
+
+async def ask_creds(bot: Bot, r):
+    await bot.send_message(r["user_id"], f"🔐 Для заказа №{r['id']} нужны данные Epic Games. "
+                           "Они уйдут только продавцу. После выполнения смените пароль.",
+                           reply_markup=inline([("Ввести данные", f"creds:{r['id']}")]))
+
+
+async def drop_creds(bot: Bot, r):
+    """Удаляет у админа сообщение с паролем."""
+    if r["creds_msg"]:
+        try:
+            await bot.delete_message(ADMIN_ID, r["creds_msg"])
+        except TelegramBadRequest:
+            await bot.send_message(ADMIN_ID, f"Удалите вручную данные по заказу №{r['id']}.")
+        query("UPDATE orders SET creds_msg=0 WHERE id=?", r["id"])
+
+
+@dp.callback_query(F.data.startswith("again:"), is_admin)
+async def again(c: CallbackQuery, bot: Bot):
+    r = get_order(int(c.data.split(":")[1]))
+    if r["status"] not in ("paid", "problem"):
+        return await c.answer("Заказ уже закрыт", show_alert=True)
+    await ask_creds(bot, r)
+    await c.answer("Запрос отправлен")
+
+
+@dp.callback_query(F.data.startswith("creds:"))
+async def creds_start(c: CallbackQuery, state: FSMContext):
+    r = get_order(int(c.data.split(":")[1]))
+    if c.from_user.id != r["user_id"] or r["status"] not in ("paid", "problem"):
+        return await c.answer("Сейчас это недоступно", show_alert=True)
+    await state.set_state(Creds.login)
+    await state.update_data(order_id=r["id"])
+    await c.message.answer("Поле 1 из 2. Логин (email) Epic Games:", reply_markup=cancel_menu)
+    await c.answer()
+
+
+@dp.message(Creds.login, F.text)
+async def creds_login(m: Message, state: FSMContext):
+    await state.update_data(login=m.text[:100])
+    await state.set_state(Creds.password)
+    await m.delete()
+    await m.answer("Поле 2 из 2. Пароль:")
+
+
+@dp.message(Creds.password, F.text)
+async def creds_password(m: Message, state: FSMContext, bot: Bot):
+    d = await state.get_data()
+    await state.clear()
+    await m.delete()
+    r = get_order(d["order_id"])
+    if r["status"] not in ("paid", "problem"):
+        return await m.answer("Заказ уже закрыт.", reply_markup=main_menu(m.from_user.id))
+    await drop_creds(bot, r)
+    sent = await bot.send_message(
+        ADMIN_ID, f"🔐 Заказ №{r['id']}\nЛогин: <tg-spoiler>{escape(d['login'])}</tg-spoiler>\n"
+                  f"Пароль: <tg-spoiler>{escape(m.text[:100])}</tg-spoiler>", parse_mode="HTML")
+    query("UPDATE orders SET creds_msg=? WHERE id=?", sent.message_id, r["id"])
+    await m.answer("Данные переданы продавцу. Если он попросит код подтверждения, "
+                   "напишите через «💬 Поддержка».", reply_markup=main_menu(m.from_user.id))
 
 
 @dp.message(StateFilter(None), F.photo | F.document)
@@ -308,11 +408,14 @@ async def order_action(c: CallbackQuery, bot: Bot):
     if action == "ok":
         await bot.send_message(user, f"✅ Оплата заказа №{order_id} подтверждена!\n\n{r['after_text']}")
         await c.message.answer(order_text(r), reply_markup=admin_buttons(r))
+        if r["need_pass"]:
+            await ask_creds(bot, r)
     elif action == "no":
         await bot.send_message(user, f"❌ Оплата заказа №{order_id} не найдена. Проверьте перевод и "
                                      "пришлите чек ещё раз или напишите в поддержку.")
         await c.message.answer("Покупатель уведомлён.")
     elif action == "sent":
+        await drop_creds(bot, r)
         await bot.send_message(user, f"📬 Заказ №{order_id} выполнен. Проверьте и подтвердите:",
                                reply_markup=inline([("✅ Всё получил", f"o:got:{order_id}")],
                                                    [("⚠️ Не получил", f"o:bad:{order_id}")]))
